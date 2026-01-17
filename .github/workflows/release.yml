@@ -1,0 +1,123 @@
+name: Release (auto bump tag + copy previous description)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type (patch/minor/major)"
+        required: false
+        default: "patch"
+        type: choice
+        options: [patch, minor, major]
+      tag_prefix:
+        description: "Tag prefix (usually 'v')"
+        required: false
+        default: "v"
+        type: string
+      artifacts_path:
+        description: "Glob path to artifacts to upload"
+        required: false
+        default: "release-assets/**"
+        type: string
+      append_note:
+        description: "Text to append to copied description"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  tag_and_release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history + tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version tag
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="${{ inputs.tag_prefix }}"
+          BUMP="${{ inputs.bump }}"
+
+          LATEST_TAG="$(git tag --list "${PREFIX}[0-9]*" --sort=-v:refname | head -n 1 || true)"
+          if [[ -z "${LATEST_TAG}" ]]; then
+            LATEST_TAG="${PREFIX}0.1.0"
+          fi
+
+          RAW="${LATEST_TAG#${PREFIX}}"
+          IFS='.' read -r -a PARTS <<< "${RAW}"
+
+          if [[ "${#PARTS[@]}" -eq 2 ]]; then
+            MAJOR="${PARTS[0]}"; MINOR="${PARTS[1]}"
+            MINOR=$((MINOR + 1))
+            NEXT_RAW="${MAJOR}.${MINOR}"
+          elif [[ "${#PARTS[@]}" -eq 3 ]]; then
+            MAJOR="${PARTS[0]}"; MINOR="${PARTS[1]}"; PATCH="${PARTS[2]}"
+            case "${BUMP}" in
+              major) MAJOR=$((MAJOR+1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR+1)); PATCH=0 ;;
+              patch|*) PATCH=$((PATCH+1)) ;;
+            esac
+            NEXT_RAW="${MAJOR}.${MINOR}.${PATCH}"
+          else
+            echo "Unsupported latest tag format: ${LATEST_TAG}"
+            exit 1
+          fi
+
+          echo "latest_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "next_tag=${PREFIX}${NEXT_RAW}" >> "$GITHUB_OUTPUT"
+
+      - name: Create and push tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          NEXT_TAG="${{ steps.ver.outputs.next_tag }}"
+          if git rev-parse "${NEXT_TAG}" >/dev/null 2>&1; then
+            echo "Tag already exists: ${NEXT_TAG}"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${NEXT_TAG}" -m "Release ${NEXT_TAG}"
+          git push origin "${NEXT_TAG}"
+
+      - name: Fetch previous release description (body)
+        id: prev
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PREV_TAG="${{ steps.ver.outputs.latest_tag }}"
+
+          # Fetch release by tag; if it doesn't exist, body is empty
+          BODY="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${PREV_TAG}" --jq '.body // ""' 2>/dev/null || true)"
+
+          # Append optional note
+          APPEND="${{ inputs.append_note }}"
+          if [[ -n "${APPEND}" ]]; then
+            BODY="${BODY}"$'\n\n'"${APPEND}"
+          fi
+
+          # Write multiline output safely
+          {
+            echo "body<<EOF"
+            echo "${BODY}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release + upload artifacts (copied description)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.next_tag }}
+          name: ${{ steps.ver.outputs.next_tag }}
+          body: ${{ steps.prev.outputs.body }}
+          files: ${{ inputs.artifacts_path }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
